@@ -58,6 +58,7 @@ use transports::{LocalAddrsWatch, Transport, TransportConfig};
 use url::Url;
 
 use self::{
+    path_exclusion::PathExclusion,
     remote_map::{RemoteMap, RemoteStateMessage},
     transports::{RelayActorConfig, Transports},
 };
@@ -91,6 +92,7 @@ mod metrics;
 pub(crate) mod biased_rtt_path_selector;
 pub(crate) mod concurrent_read_map;
 pub(crate) mod mapped_addrs;
+pub(crate) mod path_exclusion;
 pub(crate) mod remote_map;
 pub(crate) mod transports;
 
@@ -191,6 +193,8 @@ pub(crate) struct Options {
     pub(crate) metrics: EndpointMetrics,
     pub(crate) hooks: EndpointHooksList,
     pub(crate) path_selector: Arc<dyn PathSelector>,
+    /// The direct paths this endpoint does not use.
+    pub(crate) direct_path_exclusion: path_exclusion::DirectPathExclusion,
     pub(crate) portmapper_config: portmapper::PortmapperConfig,
     pub(crate) net_report_config: crate::net_report::NetReportConfig,
 
@@ -218,6 +222,9 @@ pub(crate) struct EndpointInner {
     runtime: Arc<Runtime>,
     /// Static configuration for the endpoint.
     pub(crate) static_config: StaticConfig,
+    /// The direct paths the endpoint does not use, for a test to add a tunnel interface.
+    #[cfg(test)]
+    pub(crate) path_exclusion: Arc<PathExclusion>,
 }
 
 impl Drop for EndpointInner {
@@ -889,11 +896,13 @@ impl EndpointInner {
             metrics,
             hooks,
             path_selector,
+            direct_path_exclusion,
             portmapper_config,
             net_report_config,
             static_config,
             configured_addrs,
         } = opts;
+        let path_exclusion = Arc::new(PathExclusion::new(direct_path_exclusion));
 
         let address_lookup =
             address_lookup::AddressLookupServices::with_metrics(metrics.address_lookup.clone());
@@ -983,6 +992,7 @@ impl EndpointInner {
                 address_lookup.clone(),
                 shutdown_token.child_token(),
                 path_selector,
+                path_exclusion.clone(),
                 span.clone(),
             )
         };
@@ -1021,6 +1031,14 @@ impl EndpointInner {
         // through to noq. We set the first byte of the packet to zero, which makes noq ignore
         // the packet if grease_quic_bit is set to false.
         endpoint_config.grease_quic_bit(false);
+        // Hole punching leaves out the remote addresses whose path the endpoint excludes:
+        // neither side probes them, so no path to them opens.
+        if path_exclusion.is_active() {
+            let exclusion = path_exclusion.clone();
+            endpoint_config.nat_traversal_skip(Some(Arc::new(move |remote| {
+                exclusion.excludes_remote(remote)
+            })));
+        }
 
         let local_addrs_watch = transports.local_addrs_watch();
         let transports_network_change = transports.create_network_change_sender();
@@ -1081,6 +1099,8 @@ impl EndpointInner {
         );
 
         let local_interfaces_watcher = network_monitor.interface_state();
+        #[cfg(test)]
+        let test_path_exclusion = path_exclusion.clone();
 
         #[cfg_attr(not(wasm_browser), allow(unused_mut))]
         let mut actor = Actor {
@@ -1090,6 +1110,7 @@ impl EndpointInner {
             periodic_re_stun_timer: new_re_stun_timer(false),
             network_monitor,
             local_interfaces_watcher,
+            path_exclusion,
             direct_addr_update_state,
             transports_network_change,
             direct_addr_done_rx,
@@ -1118,6 +1139,8 @@ impl EndpointInner {
             endpoint,
             runtime,
             static_config,
+            #[cfg(test)]
+            path_exclusion: test_path_exclusion,
         })
     }
 
@@ -1298,7 +1321,7 @@ impl EndpointInner {
     }
 
     #[cfg(all(test, with_crypto_provider))]
-    async fn force_network_change(&self, is_major: bool) {
+    pub(crate) async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
             .send(ActorMessage::ForceNetworkChange(is_major))
             .await
@@ -1472,6 +1495,11 @@ struct Actor {
     network_monitor: netmon::Monitor,
     /// Watcher for changes to the local network interfaces, IP addresses and routes.
     local_interfaces_watcher: n0_watcher::Direct<netmon::State>,
+    /// The direct paths this endpoint does not use, shared with the remote state actors.
+    ///
+    /// This actor hands it the local interfaces whenever they change, and leaves the
+    /// addresses it excludes out of the endpoint's direct addresses.
+    path_exclusion: Arc<PathExclusion>,
     transports_network_change: transports::NetworkChangeSender,
     /// Indicates the direct addr update state.
     direct_addr_update_state: DirectAddrUpdateState,
@@ -1664,6 +1692,8 @@ impl Actor {
     /// interfaces, assigned IP addresses and routes.
     fn handle_network_change(&mut self, is_major: bool) {
         debug!(is_major, "link change detected");
+        self.path_exclusion
+            .set_interfaces(&self.local_interfaces_watcher.get());
 
         if is_major {
             if let Err(err) = self.transports_network_change.rebind() {
@@ -1842,6 +1872,11 @@ impl Actor {
         let mut addrs: BTreeMap<SocketAddr, (DirectAddrType, Option<Ipv6AddrFlags>)> =
             BTreeMap::new();
 
+        // The interfaces the addresses below come from also say which of them are on a
+        // tunnel interface.
+        self.path_exclusion
+            .set_interfaces(&self.local_interfaces_watcher.get());
+
         // First add PortMapper provided addresses.
         let portmap_watcher = self
             .direct_addr_update_state
@@ -1906,6 +1941,12 @@ impl Actor {
                 // Filter out deprecated IPs
                 let is_deprecated = flags.map(|f| f.deprecated).unwrap_or(false);
                 if is_deprecated {
+                    return None;
+                }
+                // An address on an excluded path is no candidate: it is neither
+                // published nor offered for hole punching.
+                if self.path_exclusion.excludes_local(addr.ip()) {
+                    trace!(%addr, ?typ, "direct address is on an excluded path");
                     return None;
                 }
                 Some(DirectAddr { addr, typ })
@@ -2209,6 +2250,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            direct_path_exclusion: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2626,6 +2668,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            direct_path_exclusion: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,

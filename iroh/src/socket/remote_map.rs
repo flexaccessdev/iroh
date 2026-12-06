@@ -35,6 +35,7 @@ use super::{
         AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MappedAddr, MultipathMappedAddr,
         RelayMappedAddr,
     },
+    path_exclusion::PathExclusion,
     transports,
 };
 use crate::{
@@ -195,6 +196,8 @@ struct Tasks {
     poll_cleanup_waker: Option<Waker>,
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
     path_selector: Arc<dyn PathSelector>,
+    /// The direct paths the endpoint does not use, for all [`RemoteStateActor`]s.
+    path_exclusion: Arc<PathExclusion>,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
@@ -207,6 +210,7 @@ impl RemoteMap {
         address_lookup: address_lookup::AddressLookupServices,
         shutdown_token: CancellationToken,
         path_selector: Arc<dyn PathSelector>,
+        path_exclusion: Arc<PathExclusion>,
         span: Span,
     ) -> Self {
         Self {
@@ -220,6 +224,7 @@ impl RemoteMap {
                 tasks: Default::default(),
                 poll_cleanup_waker: None,
                 path_selector,
+                path_exclusion,
                 span,
             },
         }
@@ -382,6 +387,7 @@ impl Tasks {
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
+            self.path_exclusion.clone(),
         )
         .start(
             initial_msgs,
@@ -594,6 +600,7 @@ mod tests {
             address_lookup::AddressLookupServices::default(),
             shutdown_token.clone(),
             Arc::new(BiasedRttPathSelector::default()),
+            Arc::new(PathExclusion::new(Default::default())),
             Span::none(),
         );
         let guards = (watchable, shutdown_token.clone().drop_guard());

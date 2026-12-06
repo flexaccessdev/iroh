@@ -50,6 +50,7 @@ pub mod transports {
 use self::hooks::EndpointHooksList;
 pub use super::socket::{
     BindError, DirectAddr, DirectAddrType,
+    path_exclusion::DirectPathExclusion,
     remote_map::{
         Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream, RemoteInfo,
         TransportAddrInfo, TransportAddrUsage,
@@ -147,6 +148,7 @@ pub struct Builder {
     max_tls_tickets: usize,
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
+    direct_path_exclusion: DirectPathExclusion,
     portmapper_config: PortmapperConfig,
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -216,6 +218,7 @@ impl Builder {
             transports,
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            direct_path_exclusion: DirectPathExclusion::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             crypto_provider: None,
@@ -283,6 +286,7 @@ impl Builder {
             metrics,
             hooks: self.hooks,
             path_selector: self.path_selector,
+            direct_path_exclusion: self.direct_path_exclusion,
             portmapper_config: self.portmapper_config,
             net_report_config: self.net_report_config,
             static_config,
@@ -655,6 +659,16 @@ impl Builder {
     /// [`AddressLookupServices`]: crate::address_lookup::AddressLookupServices
     pub fn addr_filter(mut self, filter: AddrFilter) -> Self {
         self.addr_filter = Some(filter);
+        self
+    }
+
+    /// Sets the direct paths this endpoint does not use.
+    ///
+    /// For keeping a connection out of another VPN both endpoints happen to be on: see
+    /// [`DirectPathExclusion`] for what can be excluded and what excluding a path does.
+    /// The relay path is never excluded. By default nothing is.
+    pub fn exclude_direct_paths(mut self, exclusion: DirectPathExclusion) -> Self {
+        self.direct_path_exclusion = exclusion;
         self
     }
 
@@ -2151,7 +2165,8 @@ mod tests {
         address_lookup::memory::MemoryLookup,
         endpoint::{
             ApplicationClose, BindError, BindOpts, ConnectError, ConnectOptions,
-            ConnectWithOptsError, Connection, ConnectionError, PathEvent, PathEventStream, presets,
+            ConnectWithOptsError, Connection, ConnectionError, DirectPathExclusion, Path,
+            PathEvent, PathEventStream, presets,
         },
         protocol::{AcceptError, ProtocolHandler, Router},
         test_utils::{
@@ -2648,6 +2663,289 @@ mod tests {
             ConnectionError::ApplicationClosed(ApplicationClose { .. })
         ));
 
+        Ok(())
+    }
+
+    /// The exclusion that covers every IP path there is.
+    fn exclude_every_direct_path() -> DirectPathExclusion {
+        DirectPathExclusion::new().networks(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+    }
+
+    /// An endpoint on `relay_map`, online, that keeps off the paths `exclusion` covers.
+    async fn excluding_endpoint(
+        relay_map: &RelayMap,
+        exclusion: DirectPathExclusion,
+    ) -> Result<Endpoint> {
+        let ep = Endpoint::builder(presets::N0)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
+            .exclude_direct_paths(exclusion)
+            .bind()
+            .await?;
+        ep.online().await;
+        Ok(ep)
+    }
+
+    /// Fails if a path of `conn` matches `unwanted` at any time in the next `window`.
+    async fn assert_no_path(
+        conn: &Connection,
+        window: Duration,
+        what: &str,
+        unwanted: impl FnMut(&Path<'_>) -> bool,
+    ) {
+        let mut paths = conn.paths_stream();
+        match time::timeout(window, paths.wait_any(unwanted)).await {
+            Err(_elapsed) => {}
+            Ok(Some(path)) => panic!("{what}: {path:?}"),
+            Ok(None) => panic!("connection closed while watching its paths"),
+        }
+    }
+
+    /// Accepts one connection on `ep` and reads its one stream, then holds the
+    /// connection, watching that it never has an IP path, until the remote closes it.
+    async fn accept_without_ip_path(ep: Endpoint) -> Result {
+        let conn = ep.accept().await.anyerr()?.await.anyerr()?;
+        let mut recv = conn.accept_uni().await.anyerr()?;
+        assert_eq!(recv.read_to_end(100).await.anyerr()?, b"hello");
+        let mut paths = conn.paths_stream();
+        let ip_path = paths.wait_any(|path| path.is_ip()).await;
+        assert!(
+            ip_path.is_none(),
+            "IP path on the accepting side: {ip_path:?}"
+        );
+        Ok(())
+    }
+
+    /// How long the tests below watch for a direct path that must not come. Without the
+    /// exclusion the same two endpoints are direct well within it (the hole punching
+    /// that [`endpoint_two_relay_only_becomes_direct`] waits for).
+    const NO_DIRECT_PATH_WINDOW: Duration = Duration::from_secs(3);
+
+    /// A client that excludes every direct path stays on the relay: it does not send to
+    /// the server's IP addresses, though it is given them, and does not probe the ones
+    /// the server offers for hole punching.
+    #[tokio::test]
+    #[traced_test]
+    async fn excluded_direct_paths_client_stays_on_relay() -> Result {
+        let (relay_map, _relay_url, _relay_server_guard) = run_relay_server().await?;
+        let server = excluding_endpoint(&relay_map, DirectPathExclusion::new()).await?;
+        let client = excluding_endpoint(&relay_map, exclude_every_direct_path()).await?;
+
+        let server_addr = server.addr();
+        assert!(
+            server_addr.ip_addrs().next().is_some(),
+            "the server offers IP addresses: {server_addr:?}"
+        );
+        let server_task = tokio::spawn(accept_without_ip_path(server.clone()));
+
+        let conn = client.connect(server_addr, TEST_ALPN).await?;
+        let mut send = conn.open_uni().await.anyerr()?;
+        send.write_all(b"hello").await.anyerr()?;
+        send.finish().anyerr()?;
+        assert_no_path(&conn, NO_DIRECT_PATH_WINDOW, "IP path opened", |path| {
+            path.is_ip()
+        })
+        .await;
+        assert!(
+            conn.paths()
+                .iter()
+                .any(|path| path.is_relay() && path.is_selected()),
+            "the relay path is selected: {:?}",
+            conn.paths()
+        );
+
+        conn.close(0u32.into(), b"done");
+        server_task.await.anyerr()??;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    /// A server that excludes every direct path offers no IP address, in its endpoint
+    /// address or for hole punching, so a client that excludes nothing stays on the relay
+    /// with it.
+    #[tokio::test]
+    #[traced_test]
+    async fn excluded_direct_paths_server_offers_no_address() -> Result {
+        let (relay_map, _relay_url, _relay_server_guard) = run_relay_server().await?;
+        let server = excluding_endpoint(&relay_map, exclude_every_direct_path()).await?;
+        let client = excluding_endpoint(&relay_map, DirectPathExclusion::new()).await?;
+
+        let server_addr = server.addr();
+        assert_eq!(
+            server_addr.ip_addrs().next(),
+            None,
+            "an excluded address is not published"
+        );
+        assert!(server_addr.relay_urls().next().is_some());
+        let server_task = tokio::spawn(accept_without_ip_path(server.clone()));
+
+        let conn = client.connect(server_addr, TEST_ALPN).await?;
+        let mut send = conn.open_uni().await.anyerr()?;
+        send.write_all(b"hello").await.anyerr()?;
+        send.finish().anyerr()?;
+        assert_no_path(&conn, NO_DIRECT_PATH_WINDOW, "IP path opened", |path| {
+            path.is_ip()
+        })
+        .await;
+
+        conn.close(0u32.into(), b"done");
+        server_task.await.anyerr()??;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    /// An excluded path that is the connection's only path still carries it, in both
+    /// directions, but the endpoint that excludes it never selects it.
+    #[tokio::test]
+    #[traced_test]
+    async fn excluded_only_path_carries_the_connection_unselected() -> Result {
+        let server = Endpoint::builder(presets::N0)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .exclude_direct_paths(exclude_every_direct_path())
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::N0)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        assert_eq!(server.addr().ip_addrs().next(), None);
+        let server_sock = server
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| addr.is_ipv4())
+            .expect("bound to IPv4 loopback");
+        let server_addr = EndpointAddr::new(server.id()).with_ip_addr(server_sock);
+
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let conn = server.accept().await.anyerr()?.await.anyerr()?;
+                let (mut send, mut recv) = conn.accept_bi().await.anyerr()?;
+                assert_eq!(recv.read_to_end(100).await.anyerr()?, b"ping");
+                send.write_all(b"pong").await.anyerr()?;
+                send.finish().anyerr()?;
+                // Held until the client has its answer and closes.
+                let paths: Vec<String> = conn
+                    .paths()
+                    .iter()
+                    .map(|path| format!("{path:?}"))
+                    .collect();
+                let selected = conn.paths().iter().any(|path| path.is_selected());
+                conn.closed().await;
+                assert!(!selected, "the server selected an excluded path: {paths:?}");
+                assert_eq!(paths.len(), 1, "{paths:?}");
+                Ok::<_, Error>(())
+            }
+        });
+
+        let conn = client.connect(server_addr, TEST_ALPN).await?;
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        send.write_all(b"ping").await.anyerr()?;
+        send.finish().anyerr()?;
+        assert_eq!(recv.read_to_end(100).await.anyerr()?, b"pong");
+        assert!(
+            conn.paths()
+                .iter()
+                .any(|path| path.is_ip() && path.is_selected()),
+            "the client, which excludes nothing, selects the path: {:?}",
+            conn.paths()
+        );
+
+        conn.close(0u32.into(), b"done");
+        server_task.await.anyerr()??;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    /// A direct path that becomes excluded while it is selected, here by a tunnel
+    /// interface that takes its local address, is left for the relay and closed by the
+    /// client, and hole punching does not bring it back.
+    #[tokio::test]
+    #[traced_test]
+    async fn path_excluded_while_selected_is_left() -> Result {
+        let (relay_map, _relay_url, _relay_server_guard) = run_relay_server().await?;
+        // Both bound to the loopback only, so that it is their one direct path.
+        let loopback_endpoint = async |exclusion: DirectPathExclusion| -> Result<Endpoint> {
+            let ep = Endpoint::builder(presets::N0)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .exclude_direct_paths(exclusion)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+                .bind()
+                .await?;
+            ep.online().await;
+            Ok(ep)
+        };
+        let server = loopback_endpoint(DirectPathExclusion::new()).await?;
+        let client = loopback_endpoint(DirectPathExclusion::new().tunnel_interfaces(true)).await?;
+
+        let mut server_addr = server.addr();
+        server_addr.addrs.retain(|addr| addr.is_relay());
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let conn = server.accept().await.anyerr()?.await.anyerr()?;
+                let mut recv = conn.accept_uni().await.anyerr()?;
+                assert_eq!(recv.read_to_end(100).await.anyerr()?, b"hello");
+                conn.closed().await;
+                Ok::<_, Error>(())
+            }
+        });
+
+        let conn = client.connect(server_addr, TEST_ALPN).await?;
+        let mut send = conn.open_uni().await.anyerr()?;
+        send.write_all(b"hello").await.anyerr()?;
+        send.finish().anyerr()?;
+        let mut paths = conn.paths_stream();
+        // No tunnel interface yet: the loopback path is punched and selected.
+        time::timeout(
+            Duration::from_secs(10),
+            paths.wait_any(|path| path.is_ip() && path.is_selected()),
+        )
+        .await
+        .anyerr()?
+        .context("path stream ended")?;
+
+        // The loopback turns out to be a tunnel interface.
+        client
+            .inner
+            .path_exclusion
+            .add_test_tunnel(vec![Ipv4Addr::LOCALHOST.into()]);
+        client.inner.force_network_change(false).await;
+
+        time::timeout(
+            Duration::from_secs(10),
+            paths.wait_any(|path| path.is_relay() && path.is_selected()),
+        )
+        .await
+        .anyerr()?
+        .context("path stream ended")?;
+        time::timeout(
+            Duration::from_secs(10),
+            paths.wait_none(|path| path.is_ip()),
+        )
+        .await
+        .anyerr()?
+        .context("path stream ended")?;
+        // Hole punching runs again right away, the client having no direct path.
+        assert_no_path(&conn, NO_DIRECT_PATH_WINDOW, "IP path reopened", |path| {
+            path.is_ip()
+        })
+        .await;
+
+        conn.close(0u32.into(), b"done");
+        server_task.await.anyerr()??;
+        client.close().await;
+        server.close().await;
         Ok(())
     }
 
