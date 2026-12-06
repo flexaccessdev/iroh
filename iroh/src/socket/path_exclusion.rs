@@ -25,6 +25,13 @@
 //!   The selected path is looked at again on every network change and on the
 //!   periodic check of the connections.
 //!
+//! An exclusion is one endpoint's own: it keeps that endpoint from offering,
+//! probing and selecting a path, not the remote from using it. Only the client
+//! closes paths, so a path that the server alone excludes stays open if the
+//! client opens it: the server answers the client's probes as any other, sends
+//! on the relay path itself, and the client goes on sending on the path. A
+//! connection is kept off a path when both endpoints exclude it.
+//!
 //! # Which tunnel interfaces
 //!
 //! netwatch says which interfaces are layer-3 tunnels
@@ -125,7 +132,10 @@ impl DirectPathExclusion {
     /// Which interfaces are tunnels is the OS's word (interface type,
     /// point-to-point flag, or name on Apple platforms). A VPN with an
     /// Ethernet-like interface, such as ZeroTier, is not recognized: name its
-    /// network in [`Self::networks`].
+    /// network in [`Self::networks`]. Neither is a tunnel interface with no
+    /// address of its own, such as an unnumbered XFRM interface: a path is
+    /// told by its local address, and one routed through that interface has
+    /// another interface's. Name the network on its far side.
     pub fn tunnel_interfaces(mut self, exclude: bool) -> Self {
         self.tunnel_interfaces = exclude;
         self
