@@ -36,6 +36,7 @@ use crate::{
     endpoint::DirectAddr,
     socket::{
         Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
+        path_exclusion::PathExclusion,
         remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
     },
@@ -172,6 +173,12 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+    /// The direct paths the endpoint does not use.
+    ///
+    /// A path it excludes is not offered to the path selector, not sent to before the
+    /// connection has a path, and closed if it opens anyway. That it is not probed for
+    /// hole punching is noq's doing, which the endpoint tells what to skip.
+    path_exclusion: Arc<PathExclusion>,
 }
 
 impl RemoteStateActor {
@@ -183,6 +190,7 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        path_exclusion: Arc<PathExclusion>,
     ) -> Self {
         Self {
             connections: FxHashMap::default(),
@@ -203,6 +211,7 @@ impl RemoteStateActor {
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
+                path_exclusion,
             },
         }
     }
@@ -470,6 +479,21 @@ impl RemoteStateActor {
         if is_major {
             self.trigger_holepunching();
         }
+        self.leave_excluded_selected_path();
+    }
+
+    /// Selects again if the selected path is one the endpoint excludes.
+    ///
+    /// A path can become excluded while it is selected: a VPN came up and took its
+    /// route, or stopped carrying the default route. Nothing about the paths themselves
+    /// changes then, so no path event runs the selection.
+    fn leave_excluded_selected_path(&mut self) {
+        if let Some(selected) = self.state.selected_path.as_ref()
+            && self.state.path_exclusion.excludes(selected)
+        {
+            debug!(%selected, "the selected path is excluded now, selecting again");
+            self.select_path();
+        }
     }
 
     fn handle_connection_close(&mut self, conn_id: ConnId, closed: Closed) {
@@ -653,7 +677,11 @@ impl RemoteStateActor {
     fn select_path(&mut self) {
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
-            let ctx = PathSelectionContext::new(current_path, &self.connections);
+            let ctx = PathSelectionContext::new(
+                current_path,
+                &self.connections,
+                &self.state.path_exclusion,
+            );
             self.state.path_selector.select(&ctx).selected().cloned()
         };
 
@@ -709,10 +737,17 @@ impl RemoteStateActor {
                 // Relay and custom paths are kept open. Only the client closes paths,
                 // to avoid the client and server independently closing different paths
                 // and racing to abandon the last one.
+                //
+                // A path the endpoint excludes is closed even when it is the only IP path,
+                // provided the selected path is open on this connection to take over:
+                // left open as a backup, noq would send on it once the selected path
+                // stops answering.
                 if conn.side().is_client()
                     && path_fourtuple.is_ip()
                     && path_fourtuple != &selected
-                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
+                    && (conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
+                        || (conn_state.paths.values().any(|a| a == &selected)
+                            && self.state.path_exclusion.excludes(path_fourtuple)))
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
                     match path.close() {
@@ -754,6 +789,9 @@ impl RemoteStateActor {
     ///
     /// Currently we need to have 1 IP path, with a good enough latency.
     fn check_connections(&mut self) {
+        // A route can change without the network change that would have run this.
+        self.leave_excluded_selected_path();
+
         let mut is_goodenough = true;
         for conn_state in self.connections.values() {
             let mut is_conn_goodenough = false;
@@ -762,7 +800,9 @@ impl RemoteStateActor {
                     .paths
                     .iter()
                     .filter_map(|(path_id, addr)| {
-                        if addr.is_ip() {
+                        // A path the endpoint excludes carries no data, however low
+                        // its latency: it is no reason to stop hole punching.
+                        if addr.is_ip() && !self.state.path_exclusion.excludes(addr) {
                             conn.path_stats(*path_id).map(|stats| stats.rtt)
                         } else {
                             None
@@ -830,6 +870,12 @@ impl State {
                         .any(|a| a.addr == *sockaddr)
                 {
                     trace!(%sockaddr, "not sending datagram to our own address");
+                } else if let transports::Addr::Ip(sockaddr) = addr
+                    && self.path_exclusion.excludes_remote(*sockaddr)
+                {
+                    // The path that the first datagram to arrive travels becomes the
+                    // connection's first path.
+                    trace!(%sockaddr, "not sending datagram over an excluded path");
 
                 // TODO(Frando): We might want to include a local IP here in the future, if we confidently
                 // know that it is the correct one.
@@ -1331,11 +1377,19 @@ pub struct PathSelectionContext<'a> {
     source: PathsSource<'a>,
 }
 
+/// The live connections of a remote, and the paths among theirs that are not candidates.
+#[derive(Debug)]
+struct LivePaths<'a> {
+    connections: &'a FxHashMap<ConnId, ConnectionState>,
+    /// The direct paths the endpoint does not use: none of them is a candidate.
+    exclusion: &'a PathExclusion,
+}
+
 /// Either a reference to live connection state, or a synthesized list of paths
 /// (for unit-testing selectors).
 #[derive(Debug)]
 enum PathsSource<'a> {
-    Live(&'a FxHashMap<ConnId, ConnectionState>),
+    Live(LivePaths<'a>),
     #[cfg(test)]
     Test(Vec<PathSelectionData<'a>>),
 }
@@ -1345,10 +1399,14 @@ impl<'a> PathSelectionContext<'a> {
     fn new(
         current: Option<&'a transports::FourTuple>,
         connections: &'a FxHashMap<ConnId, ConnectionState>,
+        exclusion: &'a PathExclusion,
     ) -> Self {
         Self {
             current,
-            source: PathsSource::Live(connections),
+            source: PathsSource::Live(LivePaths {
+                connections,
+                exclusion,
+            }),
         }
     }
 
@@ -1365,6 +1423,12 @@ impl<'a> PathSelectionContext<'a> {
     }
 
     /// The path currently considered the preferred path to the remote endpoint, if any.
+    ///
+    /// It need not be among [`Self::paths`]: a path the endpoint excludes
+    /// ([`Builder::exclude_direct_paths`]) can be the current one, when it was the only
+    /// path at the time. A selector moves off it by selecting any of the candidates.
+    ///
+    /// [`Builder::exclude_direct_paths`]: crate::endpoint::Builder::exclude_direct_paths
     pub fn current(&self) -> Option<&transports::FourTuple> {
         self.current
     }
@@ -1373,16 +1437,24 @@ impl<'a> PathSelectionContext<'a> {
     ///
     /// The same address may appear more than once when it is a path on multiple
     /// connections to the remote.  Selectors that care should aggregate as appropriate.
+    ///
+    /// A path the endpoint excludes ([`Builder::exclude_direct_paths`]) is not among them.
+    ///
+    /// [`Builder::exclude_direct_paths`]: crate::endpoint::Builder::exclude_direct_paths
     pub fn paths(&self) -> Box<dyn Iterator<Item = PathSelectionData<'a>> + '_> {
         match &self.source {
-            PathsSource::Live(connections) => Box::new(
-                connections
+            PathsSource::Live(live) => Box::new(
+                live.connections
                     .values()
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                     .flat_map(|(state, conn)| {
-                        state.paths.iter().map(move |(path_id, addr)| {
-                            PathSelectionData::live(addr, *path_id, conn.clone())
-                        })
+                        state
+                            .paths
+                            .iter()
+                            .filter(|(_, addr)| !live.exclusion.excludes(addr))
+                            .map(move |(path_id, addr)| {
+                                PathSelectionData::live(addr, *path_id, conn.clone())
+                            })
                     }),
             ),
             #[cfg(test)]
